@@ -1,0 +1,22 @@
+name: Publish to Comfy registry
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main          # change to "master" if that is your default branch
+    paths:
+      - "pyproject.toml"   # the action runs whenever you bump the version here
+
+jobs:
+  publish-node:
+    name: Publish Custom Node to registry
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+      - name: Publish Custom Node
+        uses: Comfy-Org/publish-node-action@main
+        with:
+          # Add a repo secret named REGISTRY_ACCESS_TOKEN (created at registry.comfy.org).
+          personal_access_token: ${{ secrets.REGISTRY_ACCESS_TOKEN }}
