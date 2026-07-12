@@ -11,8 +11,7 @@ dependencies = []
 Repository = "https://github.com/harukimix/KreaSeedVarianceEnhancer"
 
 [tool.comfy]
-# Get this from https://registry.comfy.org after creating a publisher.
-PublisherId = "YOUR_PUBLISHER_ID"
+PublisherId = "harukimix"
 DisplayName = "Seed Variance Enhancer - Krea 2 Turbo"
 # Optional: an icon URL shown in the registry / Manager.
 # Icon = "https://raw.githubusercontent.com/harukimix/KreaSeedVarianceEnhancer/main/icon.png"
