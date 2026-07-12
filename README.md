@@ -71,7 +71,7 @@ end and fall back to their defaults.
 
 ```
 cd ComfyUI/custom_nodes
-# copy the KreaSeedVarianceEnhancer folder here (or unzip it here)
+git clone https://github.com/harukimix/KreaSeedVarianceEnhancer.git
 ```
 Restart ComfyUI. The node appears as **"Seed Variance Enhancer - Krea 2 Turbo"**
 under `advanced/conditioning`.
