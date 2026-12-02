@@ -1,9 +1,14 @@
 # Seed Variance Enhancer - Krea 2 Turbo
 
-A ComfyUI custom node that adds seed-dependent noise to the text conditioning to
-increase output diversity. Port of **SeedVarianceEnhancer v2.2**
-(by ChangeTheConstants, MIT-0) retuned for **Krea 2 Turbo** (8-step distilled,
-guidance_scale=0.0, Qwen3-VL 4B text encoder).
+# Added in k2-1.3.0-protect (trigger-word blocklist):
+# * protected_words: comma-separated words (LoRA triggers). The tokens of every match in
+#   prompt_text get NO noise, wherever they sit in the prompt. This is added on top of
+#   mask_starts_at / mask_percent.
+# * protect_following_tokens: also protect N tokens after each match (a short descriptor).
+# * clip + prompt_text: needed only to locate the words. Connect the same CLIP and the same
+#   prompt string that feed CLIPTextEncode. Token positions are found by tokenizing prefixes
+#   of the prompt, so no knowledge of the chat template is needed, only that the template
+#   prefix is constant.
 
 ## Troubleshooting: little or no variation  (read this first)
 
