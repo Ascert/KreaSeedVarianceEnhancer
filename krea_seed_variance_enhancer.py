@@ -30,7 +30,21 @@ import math
 #   of the prompt, so no knowledge of the chat template is needed, only that the template
 #   prefix is constant.
 
-VERSION = "k2-1.3.0-protect (base: k2-1.2.0, SVE 2.2)"
+# Added in k2-1.4.0-region (section-based noise region, for structured prompts):
+# * noise_only_after / noise_only_before: header text, e.g. "detailed_description" and
+#   "overall_soundscape". ONLY the prompt text between the two headers can receive noise;
+#   everything else (earlier sections, the headers themselves, later sections, template,
+#   reference blocks) is protected. Unlike mask_percent this does not depend on how long
+#   each section is.
+# * region_anchor = end (default): positions are counted back from the END of the real
+#   sequence, so reference images / labels placed BEFORE the prompt text cannot shift them.
+#   Use 'start' only if nothing but the chat-template prefix precedes the prompt text.
+# * region_margin_tokens: extra protected tokens next to each header boundary (tokenizing a
+#   cut prefix can be off by one around a boundary).
+# * If the region cannot be located, the node passes the conditioning through UNCHANGED
+#   rather than noising the wrong part.
+
+VERSION = "k2-1.4.0-region (base: k2-1.3.0-protect, k2-1.2.0, SVE 2.2)"
 
 
 def _first_token_list(tokenized):
@@ -104,6 +118,80 @@ def find_protected_positions(clip, text, words_csv, following):
         return [], f"protected_words: SKIPPED (error while tokenizing: {ex})"
 
 
+def _common_prefix_len(a, b):
+    n = 0
+    for x, y in zip(a, b):
+        if x is not None and x == y:
+            n += 1
+        else:
+            break
+    return n
+
+
+def _template_lens(clip):
+    """(prefix_len, suffix_len) of the chat template around the prompt text, measured from
+    two different tiny prompts."""
+    a = [_entry_id(e) for e in _first_token_list(clip.tokenize("a"))]
+    b = [_entry_id(e) for e in _first_token_list(clip.tokenize("b"))]
+    return _common_prefix_len(a, b), _common_prefix_len(list(reversed(a)), list(reversed(b)))
+
+
+def find_noise_region(clip, text, after_marker, before_marker, margin):
+    """Locate the span of prompt-text tokens that may receive noise.
+    Returns ((k_lo, k_hi, n_text, P, S), info) with [k_lo, k_hi) offsets inside the prompt
+    text tokens, or (None, info) when off / not locatable."""
+    after_marker = (after_marker or "").strip()
+    before_marker = (before_marker or "").strip()
+    if not after_marker and not before_marker:
+        return None, "noise_region: off"
+    if clip is None or not text:
+        return None, "noise_region: NOT LOCATED (connect clip and prompt_text)"
+    try:
+        n_empty = _tok_len(clip, "")
+        n_text = _tok_len(clip, text) - n_empty
+        if n_text <= 0:
+            return None, "noise_region: NOT LOCATED (tokenizer returned no text tokens)"
+        c_start, c_end = 0, len(text)
+        if after_marker:
+            m = re.search(re.escape(after_marker), text, re.IGNORECASE)
+            if not m:
+                return None, f"noise_region: NOT LOCATED (start marker '{after_marker}' not found in prompt_text)"
+            c_start = m.end()
+        if before_marker:
+            m2 = re.search(re.escape(before_marker), text[c_start:], re.IGNORECASE)
+            if not m2:
+                return None, f"noise_region: NOT LOCATED (end marker '{before_marker}' not found after the start marker)"
+            c_end = c_start + m2.start()
+        k_lo = 0 if c_start == 0 else _tok_len(clip, text[:c_start]) - n_empty
+        k_hi = n_text if c_end >= len(text) else _tok_len(clip, text[:c_end]) - n_empty
+        margin = max(0, int(margin))
+        if after_marker:
+            k_lo += margin
+        if before_marker:
+            k_hi -= margin
+        k_lo, k_hi = max(0, k_lo), min(n_text, k_hi)
+        if k_hi <= k_lo:
+            return None, "noise_region: NOT LOCATED (region is empty after margins)"
+        P, S = _template_lens(clip)
+        return (k_lo, k_hi, n_text, P, S), "noise_region: located"
+    except Exception as ex:
+        return None, f"noise_region: NOT LOCATED (error while tokenizing: {ex})"
+
+
+def region_to_positions(region, real_tokens, seq_len, anchor):
+    """Convert text-token offsets to positions in the conditioning sequence.
+    anchor='end': counted back from the end of the real sequence (minus template suffix).
+    anchor='start': counted from the start (plus template prefix). Returns (lo, hi) or None."""
+    k_lo, k_hi, n_text, P, S = region
+    if anchor == "start":
+        lo, hi = P + k_lo, P + k_hi
+    else:
+        text_end = real_tokens - S
+        lo, hi = text_end - (n_text - k_lo), text_end - (n_text - k_hi)
+    lo, hi = max(0, lo), min(seq_len, hi)
+    return (lo, hi) if hi > lo else None
+
+
 class KreaSeedVarianceEnhancer:
 
     @classmethod
@@ -131,6 +219,10 @@ class KreaSeedVarianceEnhancer:
                 "protect_following_tokens": ("INT", {"default": 0, "min": 0, "max": 64, "step": 1, "tooltip": "Also protect this many tokens after each matched word (for a short descriptor such as a position or pose)."}),
                 "clip": ("CLIP", {"tooltip": "The same CLIP that feeds CLIPTextEncode. Used only to find token positions of protected_words."}),
                 "prompt_text": ("STRING", {"forceInput": True, "multiline": True, "tooltip": "The same prompt string that feeds CLIPTextEncode."}),
+                "noise_only_after": ("STRING", {"default": "", "multiline": False, "tooltip": "Header text after which noise is allowed, e.g. 'detailed_description'. Only prompt text between this header and noise_only_before can receive noise; everything else is protected. Needs clip and prompt_text."}),
+                "noise_only_before": ("STRING", {"default": "", "multiline": False, "tooltip": "Header text where noise stops, e.g. 'overall_soundscape'. Leave empty to noise until the end of the prompt text."}),
+                "region_anchor": (["end", "start"], {"tooltip": "'end' counts the region back from the end of the real sequence, so reference images or labels placed before the prompt text cannot shift it (recommended for references). 'start' counts from the start (only if nothing but the template precedes your text)."}),
+                "region_margin_tokens": ("INT", {"default": 2, "min": 0, "max": 32, "step": 1, "tooltip": "Extra tokens kept protected next to each header boundary, to absorb off-by-one tokenization at the cut."}),
             },
         }
 
@@ -160,7 +252,9 @@ class KreaSeedVarianceEnhancer:
     def randomize_conditioning(self, conditioning, randomize_percent, auto_strength_factor, strength,
                                noise_insert, steps_switchover_percent, seed, mask_starts_at, mask_percent,
                                log_to_console, noise_distribution="uniform", granularity="values",
-                               protected_words="", protect_following_tokens=0, clip=None, prompt_text=None):
+                               protected_words="", protect_following_tokens=0, clip=None, prompt_text=None,
+                               noise_only_after="", noise_only_before="", region_anchor="end",
+                               region_margin_tokens=2):
         steps_switchover_percent = max(1, min(99, steps_switchover_percent)) / 100
         randomize_percent = max(1, min(100, randomize_percent)) / 100
         mask_percent = max(0, min(99, mask_percent)) / 100
@@ -234,6 +328,26 @@ class KreaSeedVarianceEnhancer:
             clip, prompt_text, protected_words, protect_following_tokens)
         protected_positions = [p for p in protected_positions if 0 <= p < emb.size(1)]
 
+        # Locate the section that is allowed to receive noise (everything else is protected).
+        region_allow_range = None
+        region_info = "noise_region: off"
+        if (noise_only_after or "").strip() or (noise_only_before or "").strip():
+            region, region_info = find_noise_region(
+                clip, prompt_text, noise_only_after, noise_only_before, region_margin_tokens)
+            if region is None:
+                return bail(region_info + ". Passed through unchanged so that no protected section gets noise.")
+            region_allow_range = region_to_positions(region, real_tokens, emb.size(1), region_anchor)
+            if region_allow_range is None:
+                return bail(f"noise_region: positions fall outside the sequence (real_tokens={real_tokens}, "
+                            f"text_tokens={region[2]}, template prefix/suffix={region[3]}/{region[4]}, "
+                            f"anchor={region_anchor}). Passed through unchanged.")
+            _, _, n_text, P, S = region
+            region_info = (f"noise_region: anchor={region_anchor} noisy positions "
+                           f"{region_allow_range[0]}-{region_allow_range[1] - 1} of real_tokens={real_tokens} "
+                           f"(prompt text {n_text} tokens, template prefix/suffix {P}/{S}; "
+                           f"text-only expected length {P + n_text + S}, difference to real_tokens = "
+                           f"{real_tokens - (P + n_text + S)} -> tokens from reference images, labels or a cropped template)")
+
         # Generate noise with an isolated RNG so the sampler's noise is never disturbed.
         cpu_state = torch.get_rng_state()
         cuda_state = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
@@ -261,7 +375,7 @@ class KreaSeedVarianceEnhancer:
                 torch.cuda.set_rng_state_all(cuda_state)
 
         # Protect interior null rows, the mask_percent region and the protected trigger words.
-        if mask_percent > 0 or first_null > -1 or protected_positions:
+        if mask_percent > 0 or first_null > -1 or protected_positions or region_allow_range is not None:
             seq_len = real_tokens
             if mask_starts_at == "end":
                 mask_start = seq_len - int(seq_len * mask_percent)
@@ -274,6 +388,9 @@ class KreaSeedVarianceEnhancer:
             if protected_positions:
                 word_idx = torch.tensor(protected_positions, device=emb.device, dtype=torch.long)
                 seq_protect[word_idx] = True
+            if region_allow_range is not None:
+                # Only the located section may receive noise; protect every other position.
+                seq_protect = seq_protect | (idx < region_allow_range[0]) | (idx >= region_allow_range[1])
             if first_null > -1:
                 null_mask_tensor = ~torch.tensor(null_sequences, device=emb.device, dtype=torch.bool)
                 seq_protect = seq_protect | null_mask_tensor
@@ -297,6 +414,7 @@ class KreaSeedVarianceEnhancer:
             f"distribution={noise_distribution} granularity={granularity}",
             f"values_noised(real)={noised_frac*100:.1f}% L2_perturbation(real)={l2_pct:.2f}% seed={seed}",
             protect_info,
+            region_info,
         ]
         if protected_words and protected_positions:
             diag_lines.append(f"protected token positions (check they cover your triggers): {protected_positions}")
